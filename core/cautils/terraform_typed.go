@@ -141,6 +141,8 @@ var pluralOverrides = map[string]string{
 	"condition":                  "conditions",
 	"readiness_gate":             "readinessGates",
 	"topology_spread_constraint": "topologySpreadConstraints",
+	"volume_device":              "volumeDevices",
+	"on_pod_condition":           "onPodConditions",
 }
 
 // repeatableBlocks lists HCL block labels that always encode as a JSON array,
@@ -165,6 +167,7 @@ var repeatableBlocks = map[string]bool{
 	"subset": true, "endpoint": true,
 	"address": true, "not_ready_address": true,
 	"readiness_gate": true, "topology_spread_constraint": true,
+	"volume_device": true, "on_pod_condition": true,
 	"items": true, "sources": true,
 	"preferred_during_scheduling_ignored_during_execution": true,
 	"cluster_role_selectors":                               true,
@@ -449,6 +452,20 @@ func isPodAffinityRequiredBlock(path, blockType string) bool {
 	return strings.HasSuffix(path, ".pod_affinity") || strings.HasSuffix(path, ".pod_anti_affinity")
 }
 
+// isDNSConfigOptionBlock reports whether blockType is an option block of a pod
+// dns_config, which the provider builds into the list dnsConfig.options.
+func isDNSConfigOptionBlock(path, blockType string) bool {
+	return blockType == "option" && strings.HasSuffix(path, ".dns_config")
+}
+
+// isEphemeralVolumeClaimTemplateBlock reports whether blockType is the
+// volume_claim_template of an ephemeral volume. Unlike a StatefulSet's
+// volumeClaimTemplates list, it is the single object
+// ephemeral.volumeClaimTemplate.
+func isEphemeralVolumeClaimTemplateBlock(path, blockType string) bool {
+	return blockType == "volume_claim_template" && strings.HasSuffix(path, ".ephemeral")
+}
+
 func isNestedHPAMetricBlock(path, blockType string) bool {
 	if blockType != "metric" {
 		return false
@@ -666,6 +683,14 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 		}
 		if isPodAffinityRequiredBlock(path, blockType) {
 			isRepeatable = true
+		}
+		if isDNSConfigOptionBlock(path, blockType) {
+			field = "options"
+			isRepeatable = true
+		}
+		if isEphemeralVolumeClaimTemplateBlock(path, blockType) {
+			field = "volumeClaimTemplate"
+			isRepeatable = false
 		}
 
 		if isRepeatable {

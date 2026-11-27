@@ -2397,3 +2397,112 @@ resource "kubernetes_cluster_role_v1" "cr" {
 	clusterRole := targets["ClusterRole"].(*rbacv1.ClusterRole)
 	assert.Len(t, clusterRole.AggregationRule.ClusterRoleSelectors, 1)
 }
+
+func TestExtractTypedResourcesVolumeDeviceDNSOptionsEphemeralAndPodFailurePolicy(t *testing.T) {
+	src := `
+resource "kubernetes_pod_v1" "p" {
+  metadata {
+    name = "p"
+  }
+  spec {
+    dns_config {
+      nameservers = ["1.1.1.1"]
+      option {
+        name  = "ndots"
+        value = "2"
+      }
+    }
+    container {
+      name  = "app"
+      image = "nginx"
+      volume_device {
+        name        = "raw"
+        device_path = "/dev/xvda"
+      }
+    }
+    volume {
+      name = "raw"
+      persistent_volume_claim {
+        claim_name = "c"
+      }
+    }
+    volume {
+      name = "scratch"
+      ephemeral {
+        volume_claim_template {
+          metadata {
+            labels = { app = "p" }
+          }
+          spec {
+            access_modes = ["ReadWriteOnce"]
+            resources {
+              requests = { storage = "1Gi" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+resource "kubernetes_job_v1" "j" {
+  metadata {
+    name = "j"
+  }
+  spec {
+    pod_failure_policy {
+      rule {
+        action = "Ignore"
+        on_pod_condition {
+          type = "DisruptionTarget"
+        }
+      }
+    }
+    template {
+      metadata {}
+      spec {
+        container {
+          name  = "app"
+          image = "busybox"
+        }
+      }
+    }
+  }
+}
+`
+	manifests, errs := extractTypedResources(parseTypedHCL(t, src), &hcl.EvalContext{})
+	require.Empty(t, errs)
+	require.Len(t, manifests, 2)
+
+	targets := map[string]interface{}{
+		"Pod": &corev1.Pod{},
+		"Job": &batchv1.Job{},
+	}
+	for _, m := range manifests {
+		kind, _ := m["kind"].(string)
+		target, ok := targets[kind]
+		require.True(t, ok, "unexpected kind %q", kind)
+		data, err := json.Marshal(m)
+		require.NoError(t, err)
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		require.NoError(t, dec.Decode(target), "%s does not decode into the Kubernetes type", kind)
+	}
+
+	pod := targets["Pod"].(*corev1.Pod)
+	require.Len(t, pod.Spec.Containers[0].VolumeDevices, 1)
+	assert.Equal(t, "/dev/xvda", pod.Spec.Containers[0].VolumeDevices[0].DevicePath)
+	require.NotNil(t, pod.Spec.DNSConfig)
+	require.Len(t, pod.Spec.DNSConfig.Options, 1)
+	assert.Equal(t, "ndots", pod.Spec.DNSConfig.Options[0].Name)
+	require.NotNil(t, pod.Spec.Volumes[1].Ephemeral)
+	require.NotNil(t, pod.Spec.Volumes[1].Ephemeral.VolumeClaimTemplate)
+	assert.Equal(t, "p", pod.Spec.Volumes[1].Ephemeral.VolumeClaimTemplate.Labels["app"])
+	assert.Equal(t, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, pod.Spec.Volumes[1].Ephemeral.VolumeClaimTemplate.Spec.AccessModes)
+
+	job := targets["Job"].(*batchv1.Job)
+	require.NotNil(t, job.Spec.PodFailurePolicy)
+	require.Len(t, job.Spec.PodFailurePolicy.Rules, 1)
+	require.Len(t, job.Spec.PodFailurePolicy.Rules[0].OnPodConditions, 1)
+	assert.Equal(t, corev1.DisruptionTarget, job.Spec.PodFailurePolicy.Rules[0].OnPodConditions[0].Type)
+}
